@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>日中インサイト執筆デスク | 中国・海外記事の日本事例比較リライト</title>
+  <meta name="description" content="中国語・海外の記事と図表スクリーンショットを整理し、日本の重大事例と比較した自然な日本語記事（note / LinkedIn / X / Markdown）を作成する静的Webアプリ。">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Noto+Sans+JP:wght@400;500;600;700&family=Shippori+Mincho:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <h1>日中インサイト執筆デスク</h1>
+        <span class="brand-subtitle">元記事・図表スクショ → 日本事例比較リライト</span>
+      </div>
+      <div class="header-actions">
+        <span id="modeIndicator" class="mode-indicator" title="設定からGemini APIキーを登録すると直接実行できます">
+          <span class="mode-dot"></span>
+          <span id="modeLabel">プロンプト生成モード</span>
+        </span>
+        <button id="btnLoadSample" class="btn btn-sm" type="button">サンプル読込</button>
+        <button id="btnOpenHistory" class="btn btn-sm" type="button">履歴</button>
+        <button id="btnOpenSettings" class="btn btn-sm" type="button">設定</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Input Desk -->
+    <div class="column">
+      <!-- Step 1: Source Article -->
+      <section class="panel" aria-labelledby="step1-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <span class="step-num">1</span>
+            <h2 id="step1-title">元記事テキスト</h2>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="sourceCharCount" class="panel-meta">0 文字</span>
+            <button id="btnClearInput" class="btn btn-ghost btn-sm" type="button">クリア</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label" for="articleTitle">記事タイトル（任意）</label>
+          <input id="articleTitle" class="input" type="text" placeholder="例：当AI重塑全球金融攻防, 网络安全如何跟上效率?">
+        </div>
+        <div class="field">
+          <label class="label" for="articleSource">出典・URLメモ（任意）</label>
+          <input id="articleSource" class="input" type="text" placeholder="例：財新 / GCSAレポート / WeChat URL">
+        </div>
+
+        <div id="wechatUrlBanner" class="helper-banner hidden">
+          <span>WeChatの共有URLに一時パラメータ（<code>exportkey</code> / <code>pass_ticket</code> 等）が含まれています。</span>
+          <button id="btnCleanWechatUrl" class="btn btn-sm" type="button">整形する</button>
+        </div>
+
+        <div class="field" style="margin-top:10px;">
+          <label class="label" for="articleBody">貼り付けた本文（中国語・英語・日本語など）</label>
+          <textarea id="articleBody" class="textarea" rows="8" spellcheck="false" placeholder="WeChat記事や海外ニュースの本文をここに貼り付けてください。&#10;※WeChatリンクは安全検証のためブラウザから自動取得できないため、本文コピペ＋スクショ添付での運用が確実です。"></textarea>
+        </div>
+      </section>
+
+      <!-- Step 2: Screenshots -->
+      <section class="panel" aria-labelledby="step2-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <span class="step-num">2</span>
+            <h2 id="step2-title">スクショ画像（図表・タイムライン）</h2>
+          </div>
+          <button id="btnRunOcrAll" class="btn btn-sm" type="button" disabled>画像を一括OCR</button>
+        </div>
+
+        <div id="imageDropzone" class="dropzone" tabindex="0" role="button" aria-label="画像をアップロードまたはドラッグ＆ドロップ">
+          ここに画像をドロップ、クリックして選択、または <strong>Ctrl+V / Cmd+V</strong> で貼り付け
+          <small>PNG / JPG / WebP 対応。図表やタイムラインのスクショを複数枚追加できます。</small>
+          <input id="imageFileInput" type="file" accept="image/*" multiple class="hidden">
+        </div>
+
+        <div id="imageList" class="image-list"></div>
+        <p id="ocrHint" class="helper-note">Gemini APIキーを設定すると「画像を一括OCR」で表・図の文字を自動抽出できます。未設定時は下のメモ欄へ手入力または貼り付けて使います。</p>
+      </section>
+
+      <!-- Step 3: Japanese Incidents Comparison -->
+      <section class="panel" aria-labelledby="step3-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <span class="step-num">3</span>
+            <h2 id="step3-title">比較する日本の重大事例・統計</h2>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span id="selectedIncidentsCount" class="panel-meta">0件選択</span>
+            <button id="btnToggleAddIncident" class="btn btn-sm" type="button">＋ 事例追加</button>
+          </div>
+        </div>
+
+        <div id="incidentList" class="incident-list"></div>
+
+        <form id="addIncidentForm" class="add-incident-form hidden">
+          <div class="field-row">
+            <div class="field">
+              <label class="label" for="newIncYear">年・時期</label>
+              <input id="newIncYear" class="input" type="text" placeholder="例：2026" required>
+            </div>
+            <div class="field">
+              <label class="label" for="newIncCategory">分類</label>
+              <input id="newIncCategory" class="input" type="text" placeholder="例：委託先・API連携">
+            </div>
+          </div>
+          <div class="field">
+            <label class="label" for="newIncTitle">事例・調査タイトル</label>
+            <input id="newIncTitle" class="input" type="text" placeholder="例：○○社 不正アクセス事案" required>
+          </div>
+          <div class="field">
+            <label class="label" for="newIncSummary">検証済みの事実サマリー</label>
+            <textarea id="newIncSummary" class="textarea textarea-sm" placeholder="件数・時期・経路など、出典で確認できる事実のみ記載" required></textarea>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label class="label" for="newIncParallel">元記事との共通点メモ</label>
+              <input id="newIncParallel" class="input" type="text" placeholder="例：外部ベンダー境界からの波及">
+            </div>
+            <div class="field">
+              <label class="label" for="newIncSource">出典</label>
+              <input id="newIncSource" class="input" type="text" placeholder="例：公式公表・金融庁">
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button id="btnCancelAddIncident" class="btn btn-ghost btn-sm" type="button">キャンセル</button>
+            <button class="btn btn-primary btn-sm" type="submit">保存する</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Step 4: Output Preferences -->
+      <section class="panel" aria-labelledby="step4-title">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <span class="step-num">4</span>
+            <h2 id="step4-title">出力形式・独自観点</h2>
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="label">フォーマット</span>
+          <div id="formatGroup" class="format-group">
+            <button type="button" class="format-pill is-active" data-format="note">note記事</button>
+            <button type="button" class="format-pill" data-format="linkedin">LinkedIn投稿</button>
+            <button type="button" class="format-pill" data-format="x">Xスレッド</button>
+            <button type="button" class="format-pill" data-format="brief">社内・勉強会メモ</button>
+            <button type="button" class="format-pill" data-format="verbatim">全文合稿（文字起こし）</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label" for="customAngle">今回とくに込めたい視点・現場感覚（任意）</label>
+          <textarea id="customAngle" class="textarea textarea-sm" placeholder="例：日本の金融機関の現場会議で感じる「昔からつながっている委託先への安心感」に触れたい。AIの精度より境界線の設計が怖いという話を書きたい。"></textarea>
+        </div>
+
+        <div class="checkbox-row">
+          <label class="check-label">
+            <input id="optAntiAi" type="checkbox" checked>
+            <span>「AIっぽさ除去」ルール（禁止フレーズ・文体変化）を強く適用する</span>
+          </label>
+          <label class="check-label">
+            <input id="optFrontmatter" type="checkbox">
+            <span>第二脳（<code>knowledge</code>）互換の YAML Frontmatter を付ける</span>
+          </label>
+          <label class="check-label">
+            <input id="optSources" type="checkbox" checked>
+            <span>出典・注記を末尾に明記する</span>
+          </label>
+          <label class="check-label">
+            <input id="optGrounding" type="checkbox">
+            <span>Gemini実行時に Google検索グラウンディングを併用する（対応モデルのみ）</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Action Bar -->
+      <div class="action-bar">
+        <button id="btnPrimaryAction" class="btn btn-primary" type="button">最適プロンプトを生成</button>
+        <button id="btnMakeVerbatim" class="btn" type="button">全文合稿だけ作成</button>
+        <button id="btnBuildPromptOnly" class="btn" type="button">プロンプト確認</button>
+      </div>
+    </div>
+
+    <!-- Right Column: Output Studio -->
+    <div class="column studio-column">
+      <section class="panel studio-panel" aria-label="出力プレビューと編集">
+        <div class="studio-tabs">
+          <div class="tab-list" role="tablist">
+            <button id="tabOutput" class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="output">生成結果 / 合稿</button>
+            <button id="tabPrompt" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="prompt">プロンプト</button>
+            <button id="tabCompare" class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="compare">比較メモ</button>
+          </div>
+          <div id="viewToggle" class="view-toggle">
+            <button id="btnViewPreview" class="is-active" type="button">表示</button>
+            <button id="btnViewEdit" type="button">編集</button>
+          </div>
+        </div>
+
+        <div id="statusProgress" class="status-progress hidden">
+          <span class="spinner"></span>
+          <span id="statusProgressText">処理中...</span>
+        </div>
+
+        <div class="studio-toolbar">
+          <div class="studio-stats">
+            <span id="outputCharCount">0 文字</span>
+            <span id="outputReadTime">読了目安 0分</span>
+            <span id="clicheBadge" class="cliche-badge is-clean hidden">AI表現 0件</span>
+          </div>
+          <div class="studio-toolbar-actions">
+            <button id="btnCopyMd" class="btn btn-sm" type="button">コピー</button>
+            <button id="btnCopyPlain" class="btn btn-sm" type="button">プレーンコピー</button>
+            <button id="btnDownloadMd" class="btn btn-sm" type="button">.md保存</button>
+            <button id="btnSaveHistory" class="btn btn-sm" type="button">履歴保存</button>
+          </div>
+        </div>
+
+        <div id="clicheDetails" class="cliche-details hidden"></div>
+
+        <div class="studio-body">
+          <!-- Output Tab -->
+          <div id="paneOutput">
+            <div id="outputPreview" class="article-preview">
+              <div class="empty-state">
+                <h3>執筆デスクの準備ができています</h3>
+                <p>左に記事テキスト（と必要ならスクショ）を入れて、<strong>「最適プロンプトを生成」</strong>を押すだけで、普段お使いのAIへそのまま渡せるプロンプトが完成します。<br><br>設定からご自身の Gemini API キーを登録すると、画像OCRからリライトまでこの画面内で直接実行できます。まずは右上の「サンプル読込」でお試しください。</p>
+              </div>
+            </div>
+            <textarea id="outputEditor" class="studio-editor hidden" spellcheck="false" placeholder="ここで出力Markdownを直接編集できます。"></textarea>
+          </div>
+
+          <!-- Prompt Tab -->
+          <div id="panePrompt" class="hidden">
+            <textarea id="promptEditor" class="studio-editor" readonly spellcheck="false" placeholder="「最適プロンプトを生成」または「プロンプト確認」を押すと、ここに完全なプロンプトが表示されます。"></textarea>
+          </div>
+
+          <!-- Compare Tab -->
+          <div id="paneCompare" class="hidden"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Settings Drawer -->
+  <div id="settingsOverlay" class="overlay" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="drawer-header">
+        <h2 id="settingsTitle">設定・ペルソナ管理</h2>
+        <button id="btnCloseSettings" class="btn btn-ghost btn-sm" type="button">閉じる</button>
+      </div>
+      <div class="drawer-body">
+        <div class="field">
+          <label class="label" for="geminiApiKey">
+            <span>Gemini APIキー（BYOK・任意）</span>
+            <button id="btnToggleKeyVis" class="btn btn-ghost btn-sm" type="button">表示</button>
+          </label>
+          <input id="geminiApiKey" class="input textarea-mono" type="password" autocomplete="off" placeholder="AIza...">
+          <p class="helper-note">入力したキーはお使いのブラウザ内（<code>localStorage</code>）のみに保存され、GitHubリポジトリや外部サーバーへは送信されません（実行時のみGoogle Gemini APIへ直接通信します）。</p>
+        </div>
+
+        <div class="field">
+          <label class="label" for="geminiModel">モデル</label>
+          <select id="geminiModel" class="select">
+            <option value="gemini-2.5-flash">gemini-2.5-flash（推奨・高速）</option>
+            <option value="gemini-2.5-pro">gemini-2.5-pro（高品質）</option>
+            <option value="custom">カスタム指定</option>
+          </select>
+        </div>
+        <div id="customModelWrap" class="field hidden">
+          <label class="label" for="geminiCustomModel">カスタムモデル名</label>
+          <input id="geminiCustomModel" class="input textarea-mono" type="text" placeholder="例：gemini-2.5-flash">
+        </div>
+
+        <div class="field">
+          <label class="label" for="personaText">発信ペルソナ</label>
+          <textarea id="personaText" class="textarea textarea-sm"></textarea>
+        </div>
+
+        <div class="field">
+          <label class="label" for="bannedPhrasesText">AIっぽさ検出・禁止フレーズ（1行に1つ）</label>
+          <textarea id="bannedPhrasesText" class="textarea textarea-mono" rows="7"></textarea>
+          <p class="helper-note">プロンプトの禁止ルールと、右画面の「AI表現チェッカー」の両方に反映されます。</p>
+        </div>
+
+        <div class="field">
+          <span class="label">データ管理（バックアップ / 復元）</span>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button id="btnExportData" class="btn btn-sm" type="button">設定・履歴をJSON保存</button>
+            <label class="btn btn-sm" style="margin:0;">
+              JSON読込
+              <input id="importDataInput" type="file" accept="application/json" class="hidden">
+            </label>
+            <button id="btnResetDefaults" class="btn btn-danger btn-sm" type="button">事例・文体設定を初期化</button>
+          </div>
+          <p class="helper-note">※セキュリティのため、JSONエクスポートにAPIキーは含めません。</p>
+        </div>
+      </div>
+      <div class="drawer-footer">
+        <button id="btnClearApiKey" class="btn btn-danger btn-sm" type="button">APIキーを削除</button>
+        <button id="btnSaveSettings" class="btn btn-primary btn-sm" type="button">設定を保存</button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- History Drawer -->
+  <div id="historyOverlay" class="overlay" aria-hidden="true">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+      <div class="drawer-header">
+        <h2 id="historyTitle">保存した履歴</h2>
+        <button id="btnCloseHistory" class="btn btn-ghost btn-sm" type="button">閉じる</button>
+      </div>
+      <div id="historyList" class="drawer-body"></div>
+      <div class="drawer-footer">
+        <button id="btnClearHistory" class="btn btn-danger btn-sm" type="button">履歴を全削除</button>
+      </div>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="data/defaults.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
