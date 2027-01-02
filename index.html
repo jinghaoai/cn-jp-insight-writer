@@ -91,7 +91,7 @@
         <div class="panel-head">
           <div class="panel-title-wrap">
             <span class="step-num">3</span>
-            <h2 id="step3-title">比較する日本の重大事例・統計</h2>
+            <h2 id="step3-title">比較する日本の事例・統計（記事連動）</h2>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <span id="selectedIncidentsCount" class="panel-meta">0件選択</span>
@@ -99,7 +99,41 @@
           </div>
         </div>
 
+        <div id="compareModeBar" class="compare-mode-bar" role="group" aria-label="比較事例の選び方">
+          <button type="button" class="compare-mode-btn is-active" data-compare-mode="auto">記事から自動提案</button>
+          <button type="button" class="compare-mode-btn" data-compare-mode="ai-suggest">AIに毎回選定させる</button>
+          <button type="button" class="compare-mode-btn" data-compare-mode="manual">手動で選ぶ</button>
+        </div>
+
+        <div id="topicStatusBar" class="topic-status-bar">
+          <div class="topic-status-top">
+            <span id="topicStatusText">元記事を入力すると、内容に合う日本事例を自動で判定します。</span>
+            <button id="btnRematchIncidents" class="btn btn-sm" type="button">再マッチ</button>
+          </div>
+          <div id="detectedTopicChips" class="topic-chips hidden"></div>
+        </div>
+
+        <div id="aiSuggestBox" class="ai-suggest-box">
+          <div class="ai-suggest-head">
+            <span>記事のテーマに合う日本事例を新規提案</span>
+            <button id="btnAiSuggestIncidents" class="btn btn-sm" type="button">記事からAI提案</button>
+          </div>
+          <p id="aiSuggestNote" class="helper-note" style="margin:0;color:#2c5656;">Gemini APIキー未設定時は、下のプロンプトに「元記事の内容に最も合う日本事例・統計を選定すること」という指示を自動で組み込みます。</p>
+          <div id="aiSuggestedList" class="incident-list hidden"></div>
+        </div>
+
+        <div class="incident-toolbar">
+          <input id="incidentSearch" class="input" type="search" placeholder="事例を検索（キーワード・年）">
+          <button id="btnClearSelectedIncidents" class="btn btn-ghost btn-sm" type="button">選択解除</button>
+        </div>
+        <div id="incidentFilterChips" class="incident-filter-chips"></div>
+
         <div id="incidentList" class="incident-list"></div>
+
+        <label class="check-label" style="margin-top:10px;">
+          <input id="optAllowAiExtraCases" type="checkbox" checked>
+          <span>内蔵事例だけで足りない場合、記事に合う別の日本事例・統計もAIに補完させる（出典要確認）</span>
+        </label>
 
         <form id="addIncidentForm" class="add-incident-form hidden">
           <div class="field-row">
@@ -129,6 +163,10 @@
               <label class="label" for="newIncSource">出典</label>
               <input id="newIncSource" class="input" type="text" placeholder="例：公式公表・金融庁">
             </div>
+          </div>
+          <div class="field">
+            <label class="label" for="newIncKeywords">自動マッチ用キーワード（任意・カンマ区切り）</label>
+            <input id="newIncKeywords" class="input" type="text" placeholder="例：生成AI, 大模型, LLM, 金融庁, ガバナンス">
           </div>
           <div style="display:flex;justify-content:flex-end;gap:6px;">
             <button id="btnCancelAddIncident" class="btn btn-ghost btn-sm" type="button">キャンセル</button>

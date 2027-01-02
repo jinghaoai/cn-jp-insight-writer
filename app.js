@@ -23,7 +23,7 @@
     },
     brief: {
       label: '社内・勉強会メモ',
-      guide: '金融機関や事業会社の経営層・DX/リスク担当が5分で要点をつかめる構成（概要→攻撃/構造の要点→日本での類似例→点検したい論点）。簡潔で誇張のないトーン。'
+      guide: '金融機関や事業会社の経営層・DX/リスク担当が5分で要点をつかめる構成（概要→構造の要点→日本での類似例→点検したい論点）。簡潔で誇張のないトーン。'
     },
     verbatim: {
       label: '全文合稿（文字起こし）',
@@ -31,11 +31,20 @@
     }
   };
 
+  const MATCH_THRESHOLD = 3;
+  const MAX_AUTO_SELECTED = 5;
+
   const state = {
     settings: loadSettings(),
     incidents: loadIncidents(),
     history: loadHistory(),
     selectedIncidentIds: new Set(),
+    aiSuggestedIncidents: [], // transient suggestions returned by Gemini (marked unverified)
+    compareMode: 'auto', // 'auto' | 'ai-suggest' | 'manual'
+    detectedTopics: [], // [{ id, label, score }]
+    incidentMatchScores: new Map(), // id -> number
+    activeCategoryFilter: 'すべて',
+    incidentSearchQuery: '',
     images: [], // { id, name, mimeType, dataUrl, base64, caption, ocrText }
     format: 'note',
     activeTab: 'output',
@@ -44,11 +53,6 @@
     promptText: '',
     isBusy: false
   };
-
-  // Initialize selected incidents from defaults
-  state.incidents.forEach((inc) => {
-    if (inc.defaultChecked) state.selectedIncidentIds.add(inc.id);
-  });
 
   // DOM helpers
   const $ = (id) => document.getElementById(id);
@@ -70,7 +74,20 @@
     btnRunOcrAll: $('btnRunOcrAll'),
     ocrHint: $('ocrHint'),
 
+    compareModeBar: $('compareModeBar'),
+    topicStatusBar: $('topicStatusBar'),
+    topicStatusText: $('topicStatusText'),
+    detectedTopicChips: $('detectedTopicChips'),
+    btnRematchIncidents: $('btnRematchIncidents'),
+    aiSuggestBox: $('aiSuggestBox'),
+    btnAiSuggestIncidents: $('btnAiSuggestIncidents'),
+    aiSuggestNote: $('aiSuggestNote'),
+    aiSuggestedList: $('aiSuggestedList'),
+    incidentSearch: $('incidentSearch'),
+    btnClearSelectedIncidents: $('btnClearSelectedIncidents'),
+    incidentFilterChips: $('incidentFilterChips'),
     incidentList: $('incidentList'),
+    optAllowAiExtraCases: $('optAllowAiExtraCases'),
     selectedIncidentsCount: $('selectedIncidentsCount'),
     btnToggleAddIncident: $('btnToggleAddIncident'),
     addIncidentForm: $('addIncidentForm'),
@@ -81,6 +98,7 @@
     newIncSummary: $('newIncSummary'),
     newIncParallel: $('newIncParallel'),
     newIncSource: $('newIncSource'),
+    newIncKeywords: $('newIncKeywords'),
 
     formatGroup: $('formatGroup'),
     customAngle: $('customAngle'),
@@ -144,6 +162,7 @@
   };
 
   let toastTimer = null;
+  let rematchTimer = null;
 
   function showToast(msg) {
     el.toast.textContent = msg;
@@ -151,7 +170,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.toast.classList.remove('is-visible');
-    }, 2400);
+    }, 2600);
   }
 
   // Storage loaders/savers
@@ -183,11 +202,22 @@
     localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(state.settings));
   }
 
+  // Enrich legacy saved default incidents with newly added topics/keywords without losing user edits or custom items
   function loadIncidents() {
+    const defaultMap = new Map(window.DEFAULT_JAPAN_INCIDENTS.map((item) => [item.id, item]));
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.incidents);
       const parsed = raw ? JSON.parse(raw) : null;
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((item) => {
+          const def = defaultMap.get(item.id);
+          return {
+            ...item,
+            topics: Array.isArray(item.topics) && item.topics.length ? item.topics : (def?.topics || []),
+            keywords: Array.isArray(item.keywords) && item.keywords.length ? item.keywords : (def?.keywords || [])
+          };
+        });
+      }
     } catch {
       // ignore
     }
@@ -219,7 +249,9 @@
         source: el.articleSource.value,
         body: el.articleBody.value,
         customAngle: el.customAngle.value,
-        format: state.format
+        format: state.format,
+        compareMode: state.compareMode,
+        allowAiExtraCases: el.optAllowAiExtraCases.checked
       }));
     } catch {
       // quota ignore
@@ -238,6 +270,12 @@
       if (d.format && FORMAT_META[d.format]) {
         state.format = d.format;
         syncFormatPills();
+      }
+      if (['auto', 'ai-suggest', 'manual'].includes(d.compareMode)) {
+        state.compareMode = d.compareMode;
+      }
+      if (typeof d.allowAiExtraCases === 'boolean') {
+        el.optAllowAiExtraCases.checked = d.allowAiExtraCases;
       }
     } catch {
       // ignore
@@ -265,6 +303,11 @@
       ? '記事を生成（Gemini）'
       : '最適プロンプトを生成';
     el.btnRunOcrAll.disabled = !apiOn || state.images.length === 0 || state.isBusy;
+    el.btnAiSuggestIncidents.disabled = !apiOn || state.isBusy;
+    el.btnAiSuggestIncidents.textContent = apiOn ? '記事からAI提案' : 'APIキー設定で有効';
+    el.aiSuggestNote.textContent = apiOn
+      ? '元記事のテーマに合わせて、Geminiが日本の関連事例・統計・規制動向を3〜5件提案します（要出典確認）。'
+      : 'Gemini APIキー未設定時は、下のプロンプトに「元記事の内容に最も合う日本事例・統計を選定すること」という指示を自動で組み込みます。';
     el.ocrHint.textContent = apiOn
       ? 'Gemini APIキーが設定されています。「画像を一括OCR」で表や図表のテキストを自動抽出できます。'
       : 'Gemini APIキーを設定すると「画像を一括OCR」で表・図の文字を自動抽出できます。未設定時は下のメモ欄へ手入力または貼り付けて使います。';
@@ -274,6 +317,14 @@
     el.formatGroup.querySelectorAll('.format-pill').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.format === state.format);
     });
+  }
+
+  function syncCompareModeButtons() {
+    el.compareModeBar.querySelectorAll('.compare-mode-btn').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.compareMode === state.compareMode);
+    });
+    el.aiSuggestBox.classList.toggle('hidden', state.compareMode === 'manual');
+    el.topicStatusBar.classList.toggle('hidden', state.compareMode === 'manual');
   }
 
   function updateSourceMeta() {
@@ -299,6 +350,141 @@
         return urlStr;
       }
     });
+  }
+
+  // Dynamic topic detection & incident matching
+  function getArticleCombinedText() {
+    const ocrTexts = state.images.map((img) => `${img.caption} ${img.ocrText}`).join('\n');
+    return `${el.articleTitle.value}\n${el.articleBody.value}\n${el.customAngle.value}\n${ocrTexts}`.toLowerCase();
+  }
+
+  function detectTopics(text) {
+    if (!text.trim()) return [];
+    const rules = window.TOPIC_RULES || [];
+    const scored = rules.map((rule) => {
+      let score = 0;
+      rule.keywords.forEach((kw) => {
+        const k = kw.toLowerCase();
+        if (k && text.includes(k)) {
+          score += k.length >= 3 ? 2 : 1;
+        }
+      });
+      return { id: rule.id, label: rule.label, score };
+    });
+    return scored
+      .filter((item) => item.score >= 2)
+      .sort((a, b) => b.score - a.score);
+  }
+
+  function scoreIncident(inc, text, detectedTopicIds) {
+    if (!text.trim()) return 0;
+    let score = 0;
+    const kwList = Array.isArray(inc.keywords) ? inc.keywords : [];
+    const seen = new Set();
+    kwList.forEach((kw) => {
+      const k = kw.toLowerCase().trim();
+      if (!k || seen.has(k)) return;
+      if (text.includes(k)) {
+        score += k.length >= 3 ? 2 : 1;
+        seen.add(k);
+      }
+    });
+
+    // Topic overlap adds modest weight only when keyword relevance already exists or topics match strongly
+    if (Array.isArray(inc.topics)) {
+      const overlap = inc.topics.filter((t) => detectedTopicIds.has(t)).length;
+      if (overlap > 0 && score > 0) {
+        score += overlap;
+      }
+    }
+    return score;
+  }
+
+  function runAutoMatch({ applySelection = true } = {}) {
+    const text = getArticleCombinedText();
+    state.detectedTopics = detectTopics(text);
+    const topicIds = new Set(state.detectedTopics.map((t) => t.id));
+    state.incidentMatchScores = new Map();
+
+    const ranked = state.incidents
+      .map((inc) => {
+        const score = scoreIncident(inc, text, topicIds);
+        state.incidentMatchScores.set(inc.id, score);
+        return { inc, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const strongMatches = ranked.filter((r) => r.score >= MATCH_THRESHOLD);
+
+    if (applySelection) {
+      if (state.compareMode === 'auto') {
+        state.selectedIncidentIds.clear();
+        strongMatches.slice(0, MAX_AUTO_SELECTED).forEach((r) => {
+          state.selectedIncidentIds.add(r.inc.id);
+        });
+      } else if (state.compareMode === 'ai-suggest') {
+        // Keep only AI-suggested selections unless user manually checked library items
+        for (const id of Array.from(state.selectedIncidentIds)) {
+          if (!id.startsWith('aisug_')) state.selectedIncidentIds.delete(id);
+        }
+      }
+    }
+
+    renderTopicStatus(text.trim().length > 0, strongMatches.length);
+    renderIncidentFilterChips();
+    renderIncidents();
+    renderCompareTab();
+    if (state.activeTab === 'prompt') {
+      const built = buildRewritePrompt();
+      state.promptText = built;
+      el.promptEditor.value = built;
+    }
+  }
+
+  function scheduleAutoMatch() {
+    clearTimeout(rematchTimer);
+    rematchTimer = setTimeout(() => {
+      if (state.compareMode === 'auto') {
+        runAutoMatch({ applySelection: true });
+      } else {
+        runAutoMatch({ applySelection: false });
+      }
+    }, 260);
+  }
+
+  function renderTopicStatus(hasInput, strongCount) {
+    el.topicStatusBar.classList.remove('is-empty-match');
+    el.detectedTopicChips.textContent = '';
+
+    if (!hasInput) {
+      el.topicStatusText.textContent = '元記事を入力すると、内容に合う日本事例を自動で判定します。';
+      el.detectedTopicChips.classList.add('hidden');
+      return;
+    }
+
+    if (state.compareMode === 'ai-suggest') {
+      el.topicStatusText.textContent = '「AIに毎回選定させる」モード中：内蔵の固定事例を押し付けず、記事内容に合う日本事例を都度選定します。';
+    } else if (strongCount > 0) {
+      el.topicStatusText.textContent = `元記事との一致から ${Math.min(strongCount, MAX_AUTO_SELECTED)} 件の内蔵事例を自動選択しました（手動で変更できます）。`;
+    } else {
+      el.topicStatusBar.classList.add('is-empty-match');
+      el.topicStatusText.textContent = 'この記事のテーマに近い内蔵事例は見つかりませんでした。無関係な事例は選ばず、AIが記事に合う日本事例を選定する指示を自動で入れます。';
+    }
+
+    if (state.detectedTopics.length > 0) {
+      el.detectedTopicChips.classList.remove('hidden');
+      const label = document.createElement('span');
+      label.textContent = '検出テーマ：';
+      el.detectedTopicChips.appendChild(label);
+      state.detectedTopics.slice(0, 4).forEach((t) => {
+        const chip = document.createElement('span');
+        chip.className = 'topic-chip';
+        chip.textContent = t.label;
+        el.detectedTopicChips.appendChild(chip);
+      });
+    } else {
+      el.detectedTopicChips.classList.add('hidden');
+    }
   }
 
   // Image handling
@@ -385,6 +571,7 @@
         state.images = state.images.filter((x) => x.id !== img.id);
         renderImages();
         updateModeUI();
+        scheduleAutoMatch();
       });
 
       top.append(capInput, ocrBtn, delBtn);
@@ -395,6 +582,7 @@
       memo.value = img.ocrText;
       memo.addEventListener('input', () => {
         img.ocrText = memo.value;
+        scheduleAutoMatch();
       });
 
       body.append(top, memo);
@@ -403,10 +591,169 @@
     });
   }
 
-  // Incidents rendering
+  // Filter chips & incidents rendering
+  function renderIncidentFilterChips() {
+    el.incidentFilterChips.textContent = '';
+    const categories = ['すべて'];
+    state.incidents.forEach((inc) => {
+      const cat = (inc.category || '').trim();
+      if (cat && !categories.includes(cat)) categories.push(cat);
+    });
+    if (!categories.includes(state.activeCategoryFilter)) {
+      state.activeCategoryFilter = 'すべて';
+    }
+    categories.forEach((cat) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `filter-chip${state.activeCategoryFilter === cat ? ' is-active' : ''}`;
+      btn.textContent = cat;
+      btn.addEventListener('click', () => {
+        state.activeCategoryFilter = cat;
+        renderIncidentFilterChips();
+        renderIncidents();
+      });
+      el.incidentFilterChips.appendChild(btn);
+    });
+  }
+
+  function renderAiSuggestedList() {
+    el.aiSuggestedList.textContent = '';
+    if (!state.aiSuggestedIncidents.length) {
+      el.aiSuggestedList.classList.add('hidden');
+      return;
+    }
+    el.aiSuggestedList.classList.remove('hidden');
+
+    state.aiSuggestedIncidents.forEach((inc) => {
+      const card = document.createElement('label');
+      card.className = 'incident-card';
+      if (state.selectedIncidentIds.has(inc.id)) card.classList.add('is-selected');
+
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = state.selectedIncidentIds.has(inc.id);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) state.selectedIncidentIds.add(inc.id);
+        else state.selectedIncidentIds.delete(inc.id);
+        card.classList.toggle('is-selected', checkbox.checked);
+        updateSelectedIncidentCount();
+        renderCompareTab();
+      });
+
+      const content = document.createElement('div');
+      const title = document.createElement('div');
+      title.className = 'incident-title';
+
+      const yearBadge = document.createElement('span');
+      yearBadge.className = 'incident-year';
+      yearBadge.textContent = inc.year || '時期要確認';
+
+      const aiBadge = document.createElement('span');
+      aiBadge.className = 'ai-badge';
+      aiBadge.textContent = 'AI提案・要確認';
+
+      const titleText = document.createElement('span');
+      titleText.textContent = inc.title;
+      title.append(yearBadge, aiBadge, titleText);
+
+      const summary = document.createElement('p');
+      summary.className = 'incident-summary';
+      summary.textContent = inc.summary;
+
+      const src = document.createElement('div');
+      src.className = 'incident-source';
+      src.textContent = `出典候補: ${inc.source || '未確認（公開前に確認してください）'}`;
+      content.append(title, summary, src);
+
+      const actCol = document.createElement('div');
+      actCol.className = 'incident-card-actions';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'btn btn-sm';
+      saveBtn.type = 'button';
+      saveBtn.textContent = '保存';
+      saveBtn.title = 'この事例を内蔵ライブラリに保存';
+      saveBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const savedId = `custom_${Date.now()}`;
+        const newEntry = {
+          id: savedId,
+          year: inc.year || '時期要確認',
+          category: inc.category || 'AI提案保存',
+          title: inc.title,
+          summary: inc.summary,
+          parallel: inc.parallel || '',
+          source: inc.source || '出典要確認',
+          topics: state.detectedTopics.map((t) => t.id),
+          keywords: Array.isArray(inc.keywords) ? inc.keywords : []
+        };
+        state.incidents.unshift(newEntry);
+        state.selectedIncidentIds.delete(inc.id);
+        state.selectedIncidentIds.add(savedId);
+        state.aiSuggestedIncidents = state.aiSuggestedIncidents.filter((x) => x.id !== inc.id);
+        saveIncidents();
+        renderAiSuggestedList();
+        renderIncidentFilterChips();
+        renderIncidents();
+        renderCompareTab();
+        showToast('ライブラリに保存しました（出典をご確認ください）');
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'incident-del';
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        state.aiSuggestedIncidents = state.aiSuggestedIncidents.filter((x) => x.id !== inc.id);
+        state.selectedIncidentIds.delete(inc.id);
+        renderAiSuggestedList();
+        updateSelectedIncidentCount();
+        renderCompareTab();
+      });
+
+      actCol.append(saveBtn, delBtn);
+      card.append(checkbox, content, actCol);
+      el.aiSuggestedList.appendChild(card);
+    });
+  }
+
   function renderIncidents() {
     el.incidentList.textContent = '';
-    state.incidents.forEach((inc) => {
+    const q = state.incidentSearchQuery.trim().toLowerCase();
+
+    const filtered = state.incidents
+      .filter((inc) => {
+        if (state.activeCategoryFilter !== 'すべて' && inc.category !== state.activeCategoryFilter) {
+          return false;
+        }
+        if (!q) return true;
+        const hay = `${inc.year} ${inc.category || ''} ${inc.title} ${inc.summary} ${inc.source || ''} ${(inc.keywords || []).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => {
+        if (state.compareMode === 'auto') {
+          const sa = state.incidentMatchScores.get(a.id) || 0;
+          const sb = state.incidentMatchScores.get(b.id) || 0;
+          if (sb !== sa) return sb - sa;
+        }
+        return 0;
+      });
+
+    if (!filtered.length) {
+      const p = document.createElement('p');
+      p.className = 'helper-note';
+      p.style.textAlign = 'center';
+      p.style.padding = '12px 0';
+      p.textContent = '条件に合う事例はありません。';
+      el.incidentList.appendChild(p);
+      updateSelectedIncidentCount();
+      return;
+    }
+
+    filtered.forEach((inc) => {
       const card = document.createElement('label');
       card.className = 'incident-card';
       if (state.selectedIncidentIds.has(inc.id)) card.classList.add('is-selected');
@@ -429,10 +776,19 @@
       const yearBadge = document.createElement('span');
       yearBadge.className = 'incident-year';
       yearBadge.textContent = inc.year;
+      title.append(yearBadge);
+
+      const matchScore = state.incidentMatchScores.get(inc.id) || 0;
+      if (state.compareMode !== 'manual' && matchScore >= MATCH_THRESHOLD) {
+        const mb = document.createElement('span');
+        mb.className = 'match-badge';
+        mb.textContent = matchScore >= 7 ? '関連度高' : '一致';
+        title.append(mb);
+      }
 
       const titleText = document.createElement('span');
       titleText.textContent = inc.title;
-      title.append(yearBadge, titleText);
+      title.append(titleText);
 
       const summary = document.createElement('p');
       summary.className = 'incident-summary';
@@ -455,6 +811,7 @@
         state.incidents = state.incidents.filter((x) => x.id !== inc.id);
         state.selectedIncidentIds.delete(inc.id);
         saveIncidents();
+        renderIncidentFilterChips();
         renderIncidents();
         renderCompareTab();
       });
@@ -470,7 +827,13 @@
   }
 
   function getSelectedIncidents() {
-    return state.incidents.filter((inc) => state.selectedIncidentIds.has(inc.id));
+    const all = [...state.aiSuggestedIncidents, ...state.incidents];
+    const seen = new Set();
+    return all.filter((inc) => {
+      if (!state.selectedIncidentIds.has(inc.id) || seen.has(inc.id)) return false;
+      seen.add(inc.id);
+      return true;
+    });
   }
 
   function renderCompareTab() {
@@ -480,9 +843,9 @@
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       const h3 = document.createElement('h3');
-      h3.textContent = '比較対象の日本事例が選択されていません';
+      h3.textContent = '固定の比較事例は選択されていません';
       const p = document.createElement('p');
-      p.textContent = '左の「3. 比較する日本の重大事例・統計」でチェックを入れると、ここに対比メモと出典が表示されます。';
+      p.textContent = '記事の内容に合う内蔵事例がない場合や「AIに毎回選定させる」モードでは、プロンプトに「元記事のテーマに最も合う日本の事例・統計・規制動向をAI側で選定して比較すること」という指示が自動挿入されます。';
       empty.append(h3, p);
       el.paneCompare.appendChild(empty);
       return;
@@ -492,7 +855,7 @@
       const card = document.createElement('div');
       card.className = 'compare-card';
       const h3 = document.createElement('h3');
-      h3.textContent = `[${inc.year}] ${inc.title}`;
+      h3.textContent = `[${inc.year}] ${inc.title}${inc.isAiSuggested ? '（AI提案・要確認）' : ''}`;
       const pSum = document.createElement('p');
       pSum.textContent = inc.summary;
       card.append(h3, pSum);
@@ -518,7 +881,10 @@
     const body = el.articleBody.value.trim();
 
     if (el.optFrontmatter.checked) {
-      parts.push(buildFrontmatter(title || '元記事合稿', 'inbox', ['中国金融', 'セキュリティ', '一次情報']));
+      const topicTags = state.detectedTopics.length
+        ? state.detectedTopics.slice(0, 3).map((t) => t.label)
+        : ['中国金融', '一次情報'];
+      parts.push(buildFrontmatter(title || '元記事合稿', 'inbox', topicTags));
     }
     if (title) parts.push(`# ${title}`);
     if (source) parts.push(`出典・メモ: ${source}`);
@@ -537,13 +903,13 @@
     return parts.join('\n\n').trim();
   }
 
-  function buildFrontmatter(title, type = 'knowledge', tags = ['中国金融', 'AI', 'セキュリティ']) {
+  function buildFrontmatter(title, type = 'knowledge', tags = ['中国金融', 'AI']) {
     const today = new Date().toISOString().slice(0, 10);
     const safeTitle = title.replace(/"/g, '\\"');
     return `---\ntitle: "${safeTitle}"\ntype: ${type}\ncreated: ${today}\nupdated: ${today}\ntags: [${tags.join(', ')}]\nstatus: active\n---`;
   }
 
-  // Build high-signal rewrite prompt
+  // Build high-signal rewrite prompt adapted to the article's actual topic
   function buildRewritePrompt() {
     const formatInfo = FORMAT_META[state.format] || FORMAT_META.note;
     const selected = getSelectedIncidents();
@@ -551,6 +917,7 @@
     const source = el.articleSource.value.trim();
     const body = el.articleBody.value.trim();
     const customAngle = el.customAngle.value.trim();
+    const topicLabels = state.detectedTopics.map((t) => t.label);
 
     const sections = [];
 
@@ -575,16 +942,36 @@
       sections.push(`## 今回とくに込めたい視点・現場感覚\n${customAngle}`);
     }
 
-    if (state.format !== 'verbatim' && selected.length > 0) {
-      const incBlock = selected
-        .map((inc, i) => [
-          `### ${i + 1}. [${inc.year}] ${inc.title}`,
-          `- 事実: ${inc.summary}`,
-          inc.parallel ? `- 対比の切り口: ${inc.parallel}` : '',
-          inc.source ? `- 出典: ${inc.source}` : ''
-        ].filter(Boolean).join('\n'))
-        .join('\n\n');
-      sections.push(`## 比較に織り込む日本の重大事例・統計（数値は以下を正確に使うこと）\n${incBlock}`);
+    if (state.format !== 'verbatim') {
+      if (selected.length > 0 && state.compareMode !== 'ai-suggest') {
+        const incBlock = selected
+          .map((inc, i) => [
+            `### ${i + 1}. [${inc.year}] ${inc.title}${inc.isAiSuggested ? '（AI提案・公開前に要確認）' : ''}`,
+            `- 事実: ${inc.summary}`,
+            inc.parallel ? `- 対比の切り口: ${inc.parallel}` : '',
+            inc.source ? `- 出典: ${inc.source}` : ''
+          ].filter(Boolean).join('\n'))
+          .join('\n\n');
+
+        let extraNote = '';
+        if (el.optAllowAiExtraCases.checked) {
+          extraNote = '\n\n※上記のうち元記事の核心と合致するものを優先して使い、さらに元記事のテーマにより直接合う日本の事例・公的統計・規制動向があれば追加して構いません（追加分は必ず出典と要確認の旨を明記し、不確かな数値は創作しないこと）。';
+        }
+        sections.push(`## 比較に織り込む日本の事例・統計（数値は以下を正確に使うこと）\n${incBlock}${extraNote}`);
+      } else if (selected.length > 0 && state.compareMode === 'ai-suggest') {
+        const incBlock = selected
+          .map((inc, i) => [
+            `### ${i + 1}. [${inc.year}] ${inc.title}${inc.isAiSuggested ? '（AI提案・要確認）' : ''}`,
+            `- 概要: ${inc.summary}`,
+            inc.parallel ? `- 対比の切り口: ${inc.parallel}` : '',
+            inc.source ? `- 出典候補: ${inc.source}` : ''
+          ].filter(Boolean).join('\n'))
+          .join('\n\n');
+        sections.push(`## 記事内容に合わせて選定した日本の比較事例\n${incBlock}\n\n※未確認の数値・日付がある場合は断定せず「出典要確認」と注記してください。`);
+      } else {
+        const topicHint = topicLabels.length ? `\n- 参考（検出テーマ）: ${topicLabels.join('、')}` : '';
+        sections.push(`## 日本事例との比較方針（記事内容に合わせて都度選定）\n- まず元記事の核心テーマ・業務領域・技術／制度上の論点を整理する。${topicHint}\n- その論点と構造的に最も近い**日本の重大事例・公的統計・金融庁等の規制動向・業界の取り組み**を2〜4件選定し、対比して考察する。\n- 元記事と無関係な過去の情報漏えい事件などを無理に当てはめないこと。\n- 実在・確認できる事実と数値のみを用い、不確かな細部や最新の推移は断定せず出典・要確認注記を添えること。`);
+      }
     }
 
     const extraRules = [];
@@ -620,17 +1007,22 @@
   }
 
   // Gemini API integration (direct BYOK browser call)
-  async function callGemini({ parts, useGrounding = false }) {
+  async function callGemini({ parts, useGrounding = false, responseMimeType = null }) {
     const apiKey = state.settings.apiKey.trim();
     if (!apiKey) throw new Error('Gemini APIキーが設定されていません。');
     const model = encodeURIComponent(getActiveModel());
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+    const generationConfig = {
+      temperature: useGrounding ? 0.35 : 0.7
+    };
+    if (responseMimeType && !useGrounding) {
+      generationConfig.responseMimeType = responseMimeType;
+    }
+
     const payload = {
       contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature: useGrounding ? 0.45 : 0.7
-      }
+      generationConfig
     };
     if (useGrounding) {
       payload.tools = [{ google_search: {} }];
@@ -660,6 +1052,22 @@
     return text;
   }
 
+  function parseJsonArrayFromText(raw) {
+    const cleaned = raw
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/, '')
+      .replace(/```$/, '')
+      .trim();
+    const start = cleaned.indexOf('[');
+    const end = cleaned.lastIndexOf(']');
+    if (start === -1 || end === -1 || end <= start) {
+      throw new Error('JSON配列を解析できませんでした');
+    }
+    const arr = JSON.parse(cleaned.slice(start, end + 1));
+    if (!Array.isArray(arr)) throw new Error('配列形式ではありません');
+    return arr;
+  }
+
   function setBusy(busy, message = '') {
     state.isBusy = busy;
     el.statusProgress.classList.toggle('hidden', !busy);
@@ -669,6 +1077,91 @@
     el.btnBuildPromptOnly.disabled = busy;
     updateModeUI();
     renderImages();
+  }
+
+  async function runAiSuggestIncidents() {
+    if (!hasApiKey()) {
+      showToast('設定でGemini APIキーを登録してください');
+      return;
+    }
+    const articleText = `${el.articleTitle.value}\n\n${el.articleBody.value}`.trim();
+    if (!articleText) {
+      showToast('先に元記事の本文を入力してください');
+      return;
+    }
+
+    setBusy(true, '記事内容に合う日本の比較事例を提案中...');
+    try {
+      const suggestPrompt = `以下の元記事の内容を読み、日本の金融業界・企業・DX/AI実務家に向けて比較する価値が最も高い「日本の実在する重大事例・公的統計・規制動向・業界ニュース」を3〜5件提案してください。
+
+ルール:
+- 元記事の核心テーマ（例：AIガバナンス、決済API、AML/不正検知、クラウド障害、委託先管理、サイバー攻撃など）に直接関係するものだけを選ぶこと。無関係な過去のデータ漏えい事件は選ばないこと。
+- 不確かな件数・日付は創作せず「要確認」と明記すること。
+- 出力は以下のJSON配列のみ（前置き・解説不要）:
+[
+  {
+    "year": "2026",
+    "category": "分類（短く）",
+    "title": "事例・統計・規制タイトル",
+    "summary": "要点（2文以内）",
+    "parallel": "元記事との共通点・対比ポイント",
+    "source": "出典名（機関・メディア・公表年）",
+    "keywords": ["関連語1", "関連語2", "関連語3"]
+  }
+]
+
+元記事:
+${articleText.slice(0, 6000)}`;
+
+      const useGrounding = el.optGrounding.checked;
+      let raw = '';
+      try {
+        raw = await callGemini({
+          parts: [{ text: suggestPrompt }],
+          useGrounding,
+          responseMimeType: useGrounding ? null : 'application/json'
+        });
+      } catch (err) {
+        if (useGrounding) {
+          raw = await callGemini({
+            parts: [{ text: suggestPrompt }],
+            useGrounding: false,
+            responseMimeType: 'application/json'
+          });
+        } else {
+          throw err;
+        }
+      }
+
+      const items = parseJsonArrayFromText(raw);
+      const added = items
+        .filter((x) => x && x.title && x.summary)
+        .slice(0, 5)
+        .map((x, idx) => ({
+          id: `aisug_${Date.now()}_${idx}`,
+          year: String(x.year || '時期要確認'),
+          category: String(x.category || 'AI提案'),
+          title: String(x.title),
+          summary: String(x.summary),
+          parallel: String(x.parallel || ''),
+          source: String(x.source || '出典要確認'),
+          keywords: Array.isArray(x.keywords) ? x.keywords.map(String) : [],
+          isAiSuggested: true
+        }));
+
+      if (!added.length) throw new Error('有効な提案事例が取得できませんでした');
+
+      state.aiSuggestedIncidents = added;
+      added.forEach((item) => state.selectedIncidentIds.add(item.id));
+      renderAiSuggestedList();
+      updateSelectedIncidentCount();
+      renderCompareTab();
+      showToast(`${added.length}件の比較事例を提案しました（公開前に出典確認を推奨）`);
+    } catch (err) {
+      showToast(`事例提案に失敗: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function runOcrForImage(imageId) {
@@ -690,6 +1183,7 @@
         ]
       });
       img.ocrText = text;
+      scheduleAutoMatch();
       showToast(`${img.caption || img.name} のOCRが完了しました`);
     } catch (err) {
       showToast(`OCR失敗: ${err.message}`);
@@ -726,7 +1220,6 @@
     setBusy(true, 'Geminiで記事を生成中...');
     try {
       const parts = [{ text: prompt }];
-      // Attach images directly if OCR memo is still empty so Gemini reads them too
       state.images.forEach((img) => {
         if (!img.ocrText.trim() && img.base64) {
           parts.push({
@@ -792,7 +1285,6 @@
       return;
     }
 
-    // Check banned AI phrases (ignore frontmatter & prompt code)
     const stripped = text.replace(/^---[\s\S]*?---\n?/, '');
     const hits = [];
     state.settings.bannedPhrases.forEach((raw) => {
@@ -825,7 +1317,7 @@
     }
   }
 
-  // Safe DOM-based Markdown renderer (zero unsafe HTML injection)
+  // Safe DOM-based Markdown renderer
   function renderInline(parent, text) {
     const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
     let last = 0;
@@ -877,7 +1369,6 @@
 
     let text = raw.replace(/\r\n/g, '\n');
 
-    // YAML Frontmatter
     const fmMatch = text.match(/^---\n([\s\S]*?)\n---\n?/);
     if (fmMatch) {
       const fm = document.createElement('div');
@@ -898,7 +1389,6 @@
         continue;
       }
 
-      // Code fence
       if (line.trim().startsWith('```')) {
         const buf = [];
         i++;
@@ -915,14 +1405,12 @@
         continue;
       }
 
-      // Horizontal rule
       if (/^---+$/.test(line.trim())) {
         el.outputPreview.appendChild(document.createElement('hr'));
         i++;
         continue;
       }
 
-      // Headings
       const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
       if (hMatch) {
         const tag = `h${hMatch[1].length}`;
@@ -933,7 +1421,6 @@
         continue;
       }
 
-      // Table
       if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]+\|?\s*$/.test(lines[i + 1])) {
         const parseRow = (row) => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
         const table = document.createElement('table');
@@ -964,7 +1451,6 @@
         continue;
       }
 
-      // Blockquote
       if (line.startsWith('>')) {
         const buf = [];
         while (i < lines.length && lines[i].startsWith('>')) {
@@ -980,7 +1466,6 @@
         continue;
       }
 
-      // Unordered list
       if (/^\s*[-*•]\s+/.test(line)) {
         const ul = document.createElement('ul');
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
@@ -993,7 +1478,6 @@
         continue;
       }
 
-      // Ordered list
       if (/^\s*\d+\.\s+/.test(line)) {
         const ol = document.createElement('ol');
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
@@ -1006,7 +1490,6 @@
         continue;
       }
 
-      // Paragraph
       const pBuf = [];
       while (
         i < lines.length &&
@@ -1069,7 +1552,9 @@
   function getActiveCopyText() {
     if (state.activeTab === 'prompt') return el.promptEditor.value;
     if (state.activeTab === 'compare') {
-      return getSelectedIncidents()
+      const sel = getSelectedIncidents();
+      if (!sel.length) return '固定の比較事例は選択されていません（AIが元記事の内容に応じて選定します）。';
+      return sel
         .map((i) => `[${i.year}] ${i.title}\n${i.summary}\n出典: ${i.source || '未記入'}`)
         .join('\n\n');
     }
@@ -1160,6 +1645,7 @@
         state.format = item.format || 'note';
         syncFormatPills();
         updateSourceMeta();
+        runAutoMatch({ applySelection: state.compareMode === 'auto' });
         switchTab('output');
         closeDrawer(el.historyOverlay);
         showToast('履歴から復元しました');
@@ -1206,6 +1692,7 @@
     input.addEventListener('input', () => {
       updateSourceMeta();
       saveDraft();
+      scheduleAutoMatch();
     });
   });
 
@@ -1223,9 +1710,13 @@
     el.articleBody.value = '';
     el.customAngle.value = '';
     state.images = [];
+    state.aiSuggestedIncidents = [];
+    state.selectedIncidentIds.clear();
     renderImages();
+    renderAiSuggestedList();
     updateSourceMeta();
     updateModeUI();
+    runAutoMatch({ applySelection: true });
     saveDraft();
     showToast('入力をクリアしました');
   });
@@ -1237,11 +1728,63 @@
     el.articleBody.value = s.article;
     updateSourceMeta();
     saveDraft();
+    runAutoMatch({ applySelection: state.compareMode === 'auto' });
     const prompt = buildRewritePrompt();
     state.promptText = prompt;
     el.promptEditor.value = prompt;
     switchTab('prompt');
-    showToast('架空サンプルを読み込み、プロンプトを作成しました');
+    showToast('架空サンプルを読み込み、関連事例を自動判定しました');
+  });
+
+  // Comparison mode selector
+  el.compareModeBar.addEventListener('click', (e) => {
+    const btn = e.target.closest('.compare-mode-btn');
+    if (!btn) return;
+    state.compareMode = btn.dataset.compareMode;
+    syncCompareModeButtons();
+    saveDraft();
+    if (state.compareMode === 'auto') {
+      runAutoMatch({ applySelection: true });
+      showToast('記事内容から関連事例を自動選択しました');
+    } else if (state.compareMode === 'ai-suggest') {
+      runAutoMatch({ applySelection: true });
+      showToast('AIが記事内容に合わせて事例を選定するモードに切り替えました');
+    } else {
+      runAutoMatch({ applySelection: false });
+      showToast('手動選択モードに切り替えました');
+    }
+  });
+
+  el.btnRematchIncidents.addEventListener('click', () => {
+    state.compareMode = 'auto';
+    syncCompareModeButtons();
+    runAutoMatch({ applySelection: true });
+    showToast('元記事の内容に合わせて比較事例を再判定しました');
+  });
+
+  el.btnAiSuggestIncidents.addEventListener('click', runAiSuggestIncidents);
+
+  el.incidentSearch.addEventListener('input', () => {
+    state.incidentSearchQuery = el.incidentSearch.value;
+    renderIncidents();
+  });
+
+  el.btnClearSelectedIncidents.addEventListener('click', () => {
+    state.selectedIncidentIds.clear();
+    renderAiSuggestedList();
+    renderIncidents();
+    renderCompareTab();
+    if (state.activeTab === 'prompt') {
+      el.promptEditor.value = buildRewritePrompt();
+    }
+    showToast('選択中の事例を解除しました');
+  });
+
+  el.optAllowAiExtraCases.addEventListener('change', () => {
+    saveDraft();
+    if (state.activeTab === 'prompt') {
+      el.promptEditor.value = buildRewritePrompt();
+    }
   });
 
   // Dropzone & paste
@@ -1293,6 +1836,10 @@
   });
   el.addIncidentForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    const keywords = el.newIncKeywords.value
+      .split(/[,、\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const entry = {
       id: `custom_${Date.now()}`,
       year: el.newIncYear.value.trim(),
@@ -1301,11 +1848,13 @@
       summary: el.newIncSummary.value.trim(),
       parallel: el.newIncParallel.value.trim(),
       source: el.newIncSource.value.trim() || 'ユーザー追記',
-      defaultChecked: true
+      topics: state.detectedTopics.map((t) => t.id),
+      keywords
     };
     state.incidents.unshift(entry);
     state.selectedIncidentIds.add(entry.id);
     saveIncidents();
+    renderIncidentFilterChips();
     renderIncidents();
     renderCompareTab();
     el.addIncidentForm.reset();
@@ -1444,9 +1993,8 @@
         const parsed = JSON.parse(String(reader.result));
         if (Array.isArray(parsed.incidents)) {
           state.incidents = parsed.incidents;
-          state.selectedIncidentIds = new Set(parsed.incidents.filter((i) => i.defaultChecked).map((i) => i.id));
           saveIncidents();
-          renderIncidents();
+          runAutoMatch({ applySelection: state.compareMode === 'auto' });
         }
         if (Array.isArray(parsed.history)) {
           state.history = parsed.history;
@@ -1476,13 +2024,14 @@
 
   el.btnResetDefaults.addEventListener('click', () => {
     state.incidents = window.DEFAULT_JAPAN_INCIDENTS.map((item) => ({ ...item }));
-    state.selectedIncidentIds = new Set(state.incidents.filter((i) => i.defaultChecked).map((i) => i.id));
+    state.selectedIncidentIds.clear();
+    state.aiSuggestedIncidents = [];
     state.settings.persona = window.DEFAULT_PERSONA;
     state.settings.bannedPhrases = [...window.DEFAULT_BANNED_PHRASES];
     saveIncidents();
     saveSettings();
-    renderIncidents();
-    renderCompareTab();
+    renderAiSuggestedList();
+    runAutoMatch({ applySelection: state.compareMode === 'auto' });
     populateSettingsDrawer();
     updateOutputStats(state.outputText);
     showToast('事例・文体設定を初期化しました');
@@ -1504,7 +2053,6 @@
     showToast('履歴を全削除しました');
   });
 
-  // ESC closes drawers
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeDrawer(el.settingsOverlay);
@@ -1514,8 +2062,8 @@
 
   // Boot
   restoreDraft();
-  renderIncidents();
-  renderCompareTab();
+  syncCompareModeButtons();
   updateSourceMeta();
   updateModeUI();
+  runAutoMatch({ applySelection: state.compareMode === 'auto' });
 })();
